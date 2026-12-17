@@ -223,6 +223,30 @@ jobs:
             echo '```'; head -c 60000 audit.txt; echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+  sast:
+    name: SAST (semgrep)
+    runs-on: ubuntu-latest
+    outputs:
+      outcome: ${{ steps.run.outcome }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: semgrep
+        id: run
+        continue-on-error: true  # informational, like GitLab SAST
+        shell: bash
+        run: |
+          set -o pipefail
+          docker run --rm -v "$PWD:/src" semgrep/semgrep:latest \
+            semgrep scan --config p/php --metrics=off --error /src 2>&1 | tee semgrep.txt
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo '### SAST (semgrep)'
+            echo '```'; head -c 60000 semgrep.txt; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   overview:
     name: Overview
     runs-on: ubuntu-latest
@@ -234,6 +258,7 @@ jobs:
       - phpunit
       - secret-detection
       - dependency-audit
+      - sast
     steps:
       - name: Result table
         shell: bash
@@ -244,6 +269,7 @@ jobs:
           R_PHPUNIT: ${{ needs.phpunit.outputs.outcome }}
           R_SECRETS: ${{ needs.secret-detection.result }}
           R_AUDIT: ${{ needs.dependency-audit.result }}
+          R_SAST: ${{ needs.sast.outputs.outcome }}
         run: |
           icon() {
             case "$1" in
@@ -265,6 +291,7 @@ jobs:
             echo "| PHP - PHPUnit | $(icon "$R_PHPUNIT") | informational (allow_failure) |"
             echo "| Secret detection | $(icon "$R_SECRETS") | |"
             echo "| Dependency audit | $(icon "$R_AUDIT") | |"
+            echo "| SAST (semgrep) | $(icon "$R_SAST") | informational |"
             echo
             echo 'Details per check are in the summaries of the individual jobs on this page.'
           } >> "$GITHUB_STEP_SUMMARY"
