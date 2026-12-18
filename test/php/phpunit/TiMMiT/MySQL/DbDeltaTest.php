@@ -387,6 +387,9 @@ class DbDeltaTest extends BaseTestCase
             'zero date is unchanged' => ['Europe/Amsterdam', '0000-00-00 00:00:00', '0000-00-00 00:00:00'],
             'time in the daylight saving gap is unchanged' => ['Europe/Amsterdam', '2026-03-29 02:30:00', '2026-03-29 02:30:00'],
             'invalid value is unchanged' => ['Europe/Amsterdam', 'not a date', 'not a date'],
+            'fractional seconds are kept' => ['Europe/Amsterdam', '2026-07-01 12:00:00.123456', '2026-07-01 10:00:00.123456'],
+            'fractional zero date is unchanged' => ['Europe/Amsterdam', '0000-00-00 00:00:00.000', '0000-00-00 00:00:00.000'],
+            'more than six fractional digits is unchanged' => ['Europe/Amsterdam', '2026-07-01 12:00:00.1234567', '2026-07-01 12:00:00.1234567'],
         ];
     }
 
@@ -441,6 +444,60 @@ class DbDeltaTest extends BaseTestCase
                 "    `timestamp` varchar(20) NOT NULL DEFAULT '1970-11-22 22:11:00',",
                 "    `timestamp` varchar(20) NOT NULL DEFAULT '1970-11-22 22:11:00',",
             ],
+            'fractional timestamp field' => [
+                "    `measured` timestamp(6) NOT NULL DEFAULT '2026-07-01 12:00:00.123456',",
+                "    `measured` timestamp(6) NOT NULL DEFAULT '2026-07-01 10:00:00.123456',",
+            ],
+            'DEFAULT inside a block comment is skipped' => [
+                "    `ts` timestamp /* DEFAULT '2026-01-15 12:00:00' */ DEFAULT '1970-11-22 22:11:00',",
+                "    `ts` timestamp /* DEFAULT '2026-01-15 12:00:00' */ DEFAULT '1970-11-22 21:11:00',",
+            ],
+            'DEFAULT inside a line comment is unchanged' => [
+                "    `ts` timestamp NULL, -- DEFAULT '1970-11-22 22:11:00'",
+                "    `ts` timestamp NULL, -- DEFAULT '1970-11-22 22:11:00'",
+            ],
+            'DEFAULT inside a hash comment is unchanged' => [
+                "    `ts` timestamp NULL, # DEFAULT '1970-11-22 22:11:00'",
+                "    `ts` timestamp NULL, # DEFAULT '1970-11-22 22:11:00'",
+            ],
+            'line comment after the default keeps its text' => [
+                "    `ts` timestamp NOT NULL DEFAULT '1970-11-22 22:11:00', -- was DEFAULT '2026-01-15 12:00:00'",
+                "    `ts` timestamp NOT NULL DEFAULT '1970-11-22 21:11:00', -- was DEFAULT '2026-01-15 12:00:00'",
+            ],
+        ];
+    }
+
+    /**
+     * The DEFAULT literal is found outside SQL comments and other quoted strings.
+     *
+     * @dataProvider defaultLiteralProvider
+     *
+     * @param string $definition A field definition.
+     * @param string $expected   The expected literal, or an empty string when there is none.
+     */
+    public function testFindDefaultLiteralBounds(string $definition, string $expected): void
+    {
+        $bounds = $this->invokeStaticPrivateMethod(DB::class, 'findDefaultLiteralBounds', [$definition]);
+
+        $literal = [] === $bounds ? '' : substr($definition, $bounds[0], $bounds[1]);
+        $this->assertSame($expected, $literal);
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function defaultLiteralProvider(): array
+    {
+        return [
+            'plain default' => ["status int(11) NOT NULL DEFAULT '0'", '0'],
+            'empty default' => ["name varchar(20) NOT NULL DEFAULT ''", ''],
+            'default after a block comment' => ["ts timestamp /* DEFAULT 'x' */ DEFAULT '1970-11-22 22:11:00'", '1970-11-22 22:11:00'],
+            'default only in a line comment' => ["ts timestamp NULL -- DEFAULT 'x'", ''],
+            'default only in a hash comment' => ["ts timestamp NULL # DEFAULT 'x'", ''],
+            'default inside another string' => ["note varchar(20) NOT NULL COMMENT 'no DEFAULT ''x'' here'", ''],
+            'escaped quote inside the default' => ["note varchar(20) NOT NULL DEFAULT 'it''s'", "it''s"],
+            'double dash without space is not a comment' => ["ts timestamp NULL DEFAULT '1970--11'", '1970--11'],
+            'expression default' => ['ts timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP', ''],
         ];
     }
 

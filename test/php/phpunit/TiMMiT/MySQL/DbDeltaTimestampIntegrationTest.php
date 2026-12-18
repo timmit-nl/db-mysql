@@ -53,6 +53,44 @@ class DbDeltaTimestampIntegrationTest extends BaseTestCase
 
         $this->assertArrayNotHasKey($this->table . '.sentinel', $changes);
         $this->assertArrayNotHasKey($this->table . '.retired', $changes);
+        $this->assertSame('', DB::getConfigValue('timeZoneOverride'));
+    }
+
+    /**
+     * A reconnect while dbDelta() runs keeps the session in UTC, so retried DDL uses the converted literals.
+     */
+    public function testReconnectKeepsTimeZoneOverride(): void
+    {
+        $this->connectWithEmptyTable();
+
+        DB::setConfigValue('timeZoneOverride', '+00:00');
+        try {
+            DB::reconnect();
+            $timeZoneDuringOverride = $this->invokeStaticPrivateMethod(DB::class, 'getSessionTimeZone');
+        } finally {
+            DB::setConfigValue('timeZoneOverride', '');
+        }
+        DB::reconnect();
+
+        $this->assertSame('+00:00', $timeZoneDuringOverride);
+        $this->assertNotSame('+00:00', $this->invokeStaticPrivateMethod(DB::class, 'getSessionTimeZone'));
+    }
+
+    /**
+     * A DEFAULT inside a column comment does not make dbDelta() change the default on every run.
+     */
+    public function testCommentedDefaultIsIgnored(): void
+    {
+        $this->connectWithEmptyTable();
+        $schema = str_replace(
+            "`sentinel` timestamp NOT NULL DEFAULT",
+            "`sentinel` timestamp NOT NULL /* DEFAULT '2026-01-15 12:00:00' */ DEFAULT",
+            $this->schema()
+        );
+        DB::dbDelta($schema);
+
+        $this->assertSame('1970-11-22 21:11:00', $this->utcDefaultOf('sentinel'));
+        $this->assertArrayNotHasKey($this->table . '.sentinel', DB::dbDelta($schema));
     }
 
     /**
