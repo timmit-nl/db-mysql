@@ -158,6 +158,15 @@ class DB
     private static int $lastAffectedRows = -1;
 
     /**
+     * Session time zone that connect() applies instead of the PHP time zone, such as +00:00 while dbDelta() runs.
+     *
+     * Empty when connect() uses the PHP time zone.
+     *
+     * @var string
+     */
+    private static string $timeZoneOverride = '';
+
+    /**
      * setConfigValue
      *
      * @param string $field
@@ -342,12 +351,24 @@ class DB
      * keeps the offset it started with. Named zones do need the time zone tables of MySQL to be
      * filled, which is not a given, so both fallbacks below exist.
      *
+     * While a time zone override is set, the connection gets that one instead, so a reconnect
+     * during dbDelta() keeps running its DDL in UTC.
+     *
      * @param \mysqli $mlink
      *
      * @return void
+     *
+     * @throws DBException If the server rejects the time zone override.
      */
     private static function setTimeZoneOnConnection(\mysqli $mlink): void
     {
+        if ('' !== self::$timeZoneOverride) {
+            if (!self::trySetTimeZone($mlink, self::$timeZoneOverride)) {
+                throw new DBException('Could not set session time zone to ' . self::$timeZoneOverride . ' after reconnecting.');
+            }
+            return;
+        }
+
         if (self::trySetTimeZone($mlink, date_default_timezone_get())) {
             return;
         }
@@ -1096,12 +1117,16 @@ class DB
      * dbDelta on DB
      *
      * TIMESTAMP defaults are stored in UTC and SHOW COLUMNS converts them to the
-     * session time zone. SQL files use naive literals, so schema comparison and DDL
-     * run in UTC. The previous session time zone is restored afterwards so DML keeps
-     * the PHP offset set in connect().
+     * session time zone, so schema comparison and DDL run in UTC. SQL files write
+     * TIMESTAMP literals in the PHP time zone; each one is converted to UTC with the
+     * offset of its own date before it is compared or executed. The previous session
+     * time zone is restored afterwards so DML keeps the time zone set in connect().
+     * A reconnect during dbDelta() also uses UTC.
      *
      * When UTC cannot be applied on every required connection, schema comparison is
      * not run so TIMESTAMP defaults are not rewritten against the PHP offset.
+     *
+     * The fields of a CREATE TABLE statement must each be on their own line.
      *
      * @param string|string[] $queries
      * @param bool $execute
@@ -1115,11 +1140,13 @@ class DB
         self::addToStats(__FUNCTION__);
         $previousTimeZone = self::getSessionTimeZone();
         try {
+            self::$timeZoneOverride = '+00:00';
             if (!self::setSessionTimeZoneOnAllConnections('+00:00')) {
                 throw new DBException('Could not set session time zone to UTC for dbDelta.');
             }
             return self::applyDbDelta($queries, $execute);
         } finally {
+            self::$timeZoneOverride = '';
             self::setSessionTimeZoneOnAllConnections($previousTimeZone);
         }
     }
@@ -1141,6 +1168,169 @@ class DB
         }
 
         return $result;
+    }
+
+    /**
+     * Convert a TIMESTAMP literal from the PHP time zone to UTC.
+     *
+     * The offset of the literal's own date is used, so a winter date and a summer date each get
+     * their own offset. Fractional seconds are kept as they are. A value that does not parse, or
+     * does not survive the round trip (such as 0000-00-00 00:00:00 or a time inside a daylight
+     * saving gap), is returned unchanged.
+     *
+     * @param string $literal A value in the format Y-m-d H:i:s, optionally followed by fractional seconds.
+     *
+     * @return string
+     */
+    private static function convertTimestampLiteralToUtc(string $literal): string
+    {
+        if (1 !== preg_match('/^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(\.\d{1,6})?$/', $literal, $matches)) {
+            return $literal;
+        }
+
+        $dateTime = \DateTime::createFromFormat('!Y-m-d H:i:s', $matches[1], new \DateTimeZone(date_default_timezone_get()));
+        if (false === $dateTime || $dateTime->format('Y-m-d H:i:s') !== $matches[1]) {
+            return $literal;
+        }
+
+        $dateTime->setTimezone(new \DateTimeZone('UTC'));
+
+        return $dateTime->format('Y-m-d H:i:s') . ($matches[2] ?? '');
+    }
+
+    /**
+     * Convert the DEFAULT literal of one TIMESTAMP field line to UTC.
+     *
+     * Only a line whose type directly after the field name is timestamp is changed. DATETIME and
+     * DATE literals and expressions such as current_timestamp() are returned unchanged.
+     *
+     * @param string $line One line of a CREATE TABLE statement.
+     *
+     * @return string
+     */
+    private static function convertTimestampDefaultInFieldLine(string $line): string
+    {
+        if (1 !== preg_match("/^\s*`?[^`\s]+`?\s+timestamp\b/i", $line)) {
+            return $line;
+        }
+
+        $bounds = self::findDefaultLiteralBounds($line);
+        if ([] === $bounds) {
+            return $line;
+        }
+
+        return substr($line, 0, $bounds[0])
+            . self::convertTimestampLiteralToUtc(substr($line, $bounds[0], $bounds[1]))
+            . substr($line, $bounds[0] + $bounds[1]);
+    }
+
+    /**
+     * Find the quoted DEFAULT literal of a field definition, outside SQL comments and other strings.
+     *
+     * @param string $definition A field definition or one line of a CREATE TABLE statement.
+     *
+     * @return int[] The offset and length of the literal without its quotes, or an empty array when there is none.
+     */
+    private static function findDefaultLiteralBounds(string $definition): array
+    {
+        $masked = self::maskSqlCommentsAndStringContents($definition);
+        if (1 !== preg_match("/\sDEFAULT\s+'/i", $masked, $matches, PREG_OFFSET_CAPTURE)) {
+            return [];
+        }
+
+        $start = $matches[0][1] + strlen($matches[0][0]);
+        $end = strpos($masked, "'", $start);
+        if (false === $end) {
+            return [];
+        }
+
+        return [$start, $end - $start];
+    }
+
+    /**
+     * Replace SQL comments and the contents of quoted strings with spaces.
+     *
+     * The quotes of a string stay in place and the length does not change, so an offset in the
+     * result is also an offset in the original definition.
+     *
+     * @param string $definition
+     *
+     * @return string
+     */
+    private static function maskSqlCommentsAndStringContents(string $definition): string
+    {
+        $masked = $definition;
+        $length = strlen($definition);
+        $quote = '';
+        $index = 0;
+        while ($index < $length) {
+            $char = $definition[$index];
+            $next = $definition[$index + 1] ?? '';
+            if ('' !== $quote) {
+                if ('\\' === $char || ($quote === $char && $quote === $next)) {
+                    $masked = self::maskRange($masked, $index, $index + 2);
+                    $index += 2;
+                    continue;
+                }
+                if ($quote === $char) {
+                    $quote = '';
+                } else {
+                    $masked = self::maskRange($masked, $index, $index + 1);
+                }
+                $index++;
+                continue;
+            }
+
+            if ("'" === $char || '"' === $char) {
+                $quote = $char;
+            } elseif ('/' === $char && '*' === $next) {
+                $end = strpos($definition, '*/', $index + 2);
+                $end = false === $end ? $length : $end + 2;
+                $masked = self::maskRange($masked, $index, $end);
+                $index = $end;
+                continue;
+            } elseif ('#' === $char || ('-' === $char && '-' === $next && ctype_space($definition[$index + 2] ?? ' '))) {
+                return self::maskRange($masked, $index, $length);
+            }
+            $index++;
+        }
+
+        return $masked;
+    }
+
+    /**
+     * Replace the bytes from $from up to $to with spaces.
+     *
+     * @param string $value
+     * @param int $from
+     * @param int $to
+     *
+     * @return string
+     */
+    private static function maskRange(string $value, int $from, int $to): string
+    {
+        $to = min($to, strlen($value));
+
+        return substr_replace($value, str_repeat(' ', $to - $from), $from, $to - $from);
+    }
+
+    /**
+     * Convert the TIMESTAMP DEFAULT literals of a CREATE TABLE statement to UTC.
+     *
+     * Schema files write TIMESTAMP literals in the PHP time zone, while dbDelta() runs its DDL in UTC.
+     *
+     * @param string $query
+     *
+     * @return string
+     */
+    private static function convertTimestampDefaultsInCreateTable(string $query): string
+    {
+        $lines = explode("\n", $query);
+        foreach ($lines as $key => $line) {
+            $lines[$key] = self::convertTimestampDefaultInFieldLine($line);
+        }
+
+        return implode("\n", $lines);
     }
 
     /**
@@ -1173,7 +1363,7 @@ class DB
         // Create a tablename index for an array ($cqueries) of queries
         foreach ($queries as $qry) {
             if (1 === preg_match("|CREATE TABLE ([^ ]*)|", $qry, $matches)) {
-                $cqueries[trim($matches[1], '`')] = $qry;
+                $cqueries[trim($matches[1], '`')] = self::convertTimestampDefaultsInCreateTable($qry);
                 $for_update[trim($matches[1], '`')] = 'Created table ' . $matches[1];
             } elseif (1 === preg_match("|CREATE DATABASE ([^ ]*)|", $qry, $matches)) {
                 array_unshift($cqueries, $qry);
@@ -1258,8 +1448,9 @@ class DB
 
                     // Get the default value from the array
                     // todo: Remove this?
-                    if (1 === preg_match("| DEFAULT '(.*?)'|i", $cfields[strtolower($tablefield['Field'])], $matches)) {
-                        $default_value = $matches[1];
+                    $defaultBounds = self::findDefaultLiteralBounds($cfields[strtolower($tablefield['Field'])]);
+                    if ([] !== $defaultBounds) {
+                        $default_value = substr($cfields[strtolower($tablefield['Field'])], $defaultBounds[0], $defaultBounds[1]);
                         $currentDefaultValue = trim(($tablefield['Default'] ?? ''), "'");
                         if ($currentDefaultValue !== $default_value) {
                             // Add a query to change the column's default value
