@@ -116,6 +116,7 @@ try {
   `getColumnsOfTable()` and `getCollationOfTableColumn()`.
 - **`dbDelta()`**: reconciles your `CREATE TABLE` statements with the actual
   database and returns the changes it made (or would make with `$execute = false`).
+  Write `TIMESTAMP` default literals in the PHP time zone; `dbDelta()` converts them to UTC.
 - **`export2Csv()`**: exports a table, optionally filtered with a `Collection`.
 - **`makeId()`**: creates random or seed-based identifiers. See
   [makeId vs. UUID](docs/makeId-vs-uuid.md) for a comparison.

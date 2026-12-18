@@ -1096,9 +1096,10 @@ class DB
      * dbDelta on DB
      *
      * TIMESTAMP defaults are stored in UTC and SHOW COLUMNS converts them to the
-     * session time zone. SQL files use naive literals, so schema comparison and DDL
-     * run in UTC. The previous session time zone is restored afterwards so DML keeps
-     * the PHP offset set in connect().
+     * session time zone, so schema comparison and DDL run in UTC. SQL files write
+     * TIMESTAMP literals in the PHP time zone; each one is converted to UTC with the
+     * offset of its own date before it is compared or executed. The previous session
+     * time zone is restored afterwards so DML keeps the time zone set in connect().
      *
      * When UTC cannot be applied on every required connection, schema comparison is
      * not run so TIMESTAMP defaults are not rewritten against the PHP offset.
@@ -1144,6 +1145,67 @@ class DB
     }
 
     /**
+     * Convert a TIMESTAMP literal from the PHP time zone to UTC.
+     *
+     * The offset of the literal's own date is used, so a winter date and a summer date each get
+     * their own offset. A value that does not parse, or does not survive the round trip (such as
+     * 0000-00-00 00:00:00 or a time inside a daylight saving gap), is returned unchanged.
+     *
+     * @param string $literal A value in the format Y-m-d H:i:s.
+     *
+     * @return string
+     */
+    private static function convertTimestampLiteralToUtc(string $literal): string
+    {
+        $dateTime = \DateTime::createFromFormat('!Y-m-d H:i:s', $literal, new \DateTimeZone(date_default_timezone_get()));
+        if (false === $dateTime || $dateTime->format('Y-m-d H:i:s') !== $literal) {
+            return $literal;
+        }
+
+        $dateTime->setTimezone(new \DateTimeZone('UTC'));
+
+        return $dateTime->format('Y-m-d H:i:s');
+    }
+
+    /**
+     * Convert the DEFAULT literal of one TIMESTAMP field line to UTC.
+     *
+     * Only a line whose type directly after the field name is timestamp is changed. DATETIME and
+     * DATE literals and expressions such as current_timestamp() are returned unchanged.
+     *
+     * @param string $line One line of a CREATE TABLE statement.
+     *
+     * @return string
+     */
+    private static function convertTimestampDefaultInFieldLine(string $line): string
+    {
+        if (1 !== preg_match("/^(\s*`?[^`\s]+`?\s+timestamp\b.*?\sDEFAULT\s+')([^']*)('.*)$/is", $line, $matches)) {
+            return $line;
+        }
+
+        return $matches[1] . self::convertTimestampLiteralToUtc($matches[2]) . $matches[3];
+    }
+
+    /**
+     * Convert the TIMESTAMP DEFAULT literals of a CREATE TABLE statement to UTC.
+     *
+     * Schema files write TIMESTAMP literals in the PHP time zone, while dbDelta() runs its DDL in UTC.
+     *
+     * @param string $query
+     *
+     * @return string
+     */
+    private static function convertTimestampDefaultsInCreateTable(string $query): string
+    {
+        $lines = explode("\n", $query);
+        foreach ($lines as $key => $line) {
+            $lines[$key] = self::convertTimestampDefaultInFieldLine($line);
+        }
+
+        return implode("\n", $lines);
+    }
+
+    /**
      * Apply the CREATE TABLE / ALTER TABLE reconciliation for dbDelta.
      *
      * @param string|string[] $queries
@@ -1173,7 +1235,7 @@ class DB
         // Create a tablename index for an array ($cqueries) of queries
         foreach ($queries as $qry) {
             if (1 === preg_match("|CREATE TABLE ([^ ]*)|", $qry, $matches)) {
-                $cqueries[trim($matches[1], '`')] = $qry;
+                $cqueries[trim($matches[1], '`')] = self::convertTimestampDefaultsInCreateTable($qry);
                 $for_update[trim($matches[1], '`')] = 'Created table ' . $matches[1];
             } elseif (1 === preg_match("|CREATE DATABASE ([^ ]*)|", $qry, $matches)) {
                 array_unshift($cqueries, $qry);

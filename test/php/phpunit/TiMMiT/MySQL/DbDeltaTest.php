@@ -8,13 +8,13 @@ use TiMMiT\MySQL\DB;
 use test\php\phpunit\BaseTestCase;
 
 /**
- * Tests for the index handling in DB::dbDelta().
+ * Tests for the index and TIMESTAMP default handling in DB::dbDelta().
  *
  * These cover the query building performed by DB::buildAddIndexQuery(), which decides whether a
- * pre-existing key must be dropped (in the same ALTER statement) before it is re-added, and
+ * pre-existing key must be dropped (in the same ALTER statement) before it is re-added,
  * DB::normalizeIndexDefinition(), which decides whether an existing index already matches the
- * CREATE TABLE definition. The full dbDelta() flow itself cannot be unit tested here because it
- * requires a live database connection.
+ * CREATE TABLE definition, and the conversion of TIMESTAMP default literals to UTC. The full
+ * dbDelta() flow itself cannot be unit tested here because it requires a live database connection.
  */
 class DbDeltaTest extends BaseTestCase
 {
@@ -350,5 +350,122 @@ class DbDeltaTest extends BaseTestCase
                 '',
             ],
         ];
+    }
+
+    /**
+     * A TIMESTAMP literal is converted from the PHP time zone to UTC with the offset of its own date.
+     *
+     * @dataProvider timestampLiteralProvider
+     *
+     * @param string $timeZone The PHP time zone during the conversion.
+     * @param string $literal  The literal from the schema file.
+     * @param string $expected The expected UTC literal.
+     */
+    public function testConvertTimestampLiteralToUtc(string $timeZone, string $literal, string $expected): void
+    {
+        $previousTimeZone = date_default_timezone_get();
+        date_default_timezone_set($timeZone);
+        try {
+            $result = $this->invokeStaticPrivateMethod(DB::class, 'convertTimestampLiteralToUtc', [$literal]);
+        } finally {
+            date_default_timezone_set($previousTimeZone);
+        }
+
+        $this->assertSame($expected, $result);
+    }
+
+    /**
+     * @return array<string, array{string, string, string}>
+     */
+    public static function timestampLiteralProvider(): array
+    {
+        return [
+            'sentinel in 1970 uses UTC+1' => ['Europe/Amsterdam', '1970-11-22 22:11:00', '1970-11-22 21:11:00'],
+            'summer date uses UTC+2' => ['Europe/Amsterdam', '2026-07-01 12:00:00', '2026-07-01 10:00:00'],
+            'winter date uses UTC+1' => ['Europe/Amsterdam', '2026-01-15 12:00:00', '2026-01-15 11:00:00'],
+            'UTC is unchanged' => ['UTC', '1970-11-22 22:11:00', '1970-11-22 22:11:00'],
+            'zero date is unchanged' => ['Europe/Amsterdam', '0000-00-00 00:00:00', '0000-00-00 00:00:00'],
+            'time in the daylight saving gap is unchanged' => ['Europe/Amsterdam', '2026-03-29 02:30:00', '2026-03-29 02:30:00'],
+            'invalid value is unchanged' => ['Europe/Amsterdam', 'not a date', 'not a date'],
+        ];
+    }
+
+    /**
+     * Only the DEFAULT literal of a TIMESTAMP field line is converted.
+     *
+     * @dataProvider timestampFieldLineProvider
+     *
+     * @param string $line     One line of a CREATE TABLE statement.
+     * @param string $expected The expected line.
+     */
+    public function testConvertTimestampDefaultInFieldLine(string $line, string $expected): void
+    {
+        $previousTimeZone = date_default_timezone_get();
+        date_default_timezone_set('Europe/Amsterdam');
+        try {
+            $result = $this->invokeStaticPrivateMethod(DB::class, 'convertTimestampDefaultInFieldLine', [$line]);
+        } finally {
+            date_default_timezone_set($previousTimeZone);
+        }
+
+        $this->assertSame($expected, $result);
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function timestampFieldLineProvider(): array
+    {
+        return [
+            'quoted timestamp field' => [
+                "    `date_activated` timestamp NOT NULL DEFAULT '1970-11-22 22:11:00',",
+                "    `date_activated` timestamp NOT NULL DEFAULT '1970-11-22 21:11:00',",
+            ],
+            'unquoted timestamp field' => [
+                "    date_assigned timestamp NOT NULL DEFAULT '1970-11-22 22:11:00',",
+                "    date_assigned timestamp NOT NULL DEFAULT '1970-11-22 21:11:00',",
+            ],
+            'timestamp with zero date' => [
+                "    `date_activated` timestamp NOT NULL DEFAULT '0000-00-00 00:00:00',",
+                "    `date_activated` timestamp NOT NULL DEFAULT '0000-00-00 00:00:00',",
+            ],
+            'datetime field is unchanged' => [
+                "    `date_retired` datetime NOT NULL DEFAULT '9999-12-31 00:00:00',",
+                "    `date_retired` datetime NOT NULL DEFAULT '9999-12-31 00:00:00',",
+            ],
+            'current_timestamp default is unchanged' => [
+                '    `imported` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,',
+                '    `imported` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,',
+            ],
+            'field named like a type is unchanged' => [
+                "    `timestamp` varchar(20) NOT NULL DEFAULT '1970-11-22 22:11:00',",
+                "    `timestamp` varchar(20) NOT NULL DEFAULT '1970-11-22 22:11:00',",
+            ],
+        ];
+    }
+
+    /**
+     * A CREATE TABLE statement gets UTC literals for its TIMESTAMP columns only.
+     */
+    public function testConvertTimestampDefaultsInCreateTable(): void
+    {
+        $query = "CREATE TABLE `sim` (\n"
+            . "    `sim_id` varchar(33) NOT NULL,\n"
+            . "    `imported` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,\n"
+            . "    `date_activated` timestamp NOT NULL DEFAULT '1970-11-22 22:11:00',\n"
+            . "    `date_retired` datetime NOT NULL DEFAULT '9999-12-31 00:00:00',\n"
+            . "    PRIMARY KEY (`sim_id`)\n"
+            . ')';
+        $expected = str_replace("DEFAULT '1970-11-22 22:11:00'", "DEFAULT '1970-11-22 21:11:00'", $query);
+
+        $previousTimeZone = date_default_timezone_get();
+        date_default_timezone_set('Europe/Amsterdam');
+        try {
+            $result = $this->invokeStaticPrivateMethod(DB::class, 'convertTimestampDefaultsInCreateTable', [$query]);
+        } finally {
+            date_default_timezone_set($previousTimeZone);
+        }
+
+        $this->assertSame($expected, $result);
     }
 }
